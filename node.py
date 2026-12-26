@@ -1,4 +1,4 @@
-"""Distributed node with Lamport and Vector clocks (Parts 1 & 2)."""
+"""Distributed node with Lamport clocks, Vector clocks, and Causal delivery (Parts 1-3)."""
 import json
 import os
 import threading
@@ -24,20 +24,68 @@ class NodeState:
             self.vc.setdefault(_peer_key(peer), 0)
         self.messages = []
         self.seen_ids = set()
+        self.pending = []
 
-    def _ensure_keys(self, remote_vc, sender_id=None):
+    def _register_keys(self, msg_vc, sender_id=None):
         if sender_id:
             self.vc.setdefault(sender_id, 0)
-        for k, v in (remote_vc or {}).items():
+        for k in (msg_vc or {}):
             self.vc.setdefault(k, 0)
-            if int(v) > self.vc[k]:
-                self.vc[k] = int(v)
+
+    def _can_deliver_locked(self, msg):
+        sender = msg["from"]
+        msg_vc = {k: int(v) for k, v in (msg.get("vc") or {}).items()}
+        self._register_keys(msg_vc, sender_id=sender)
+
+        sender_clock = msg_vc.get(sender, 0)
+        local_sender_clock = self.vc.get(sender, 0)
+        if sender_clock <= local_sender_clock:
+            return False
+
+        for k, v in msg_vc.items():
+            if k == sender:
+                continue
+            if int(v) > self.vc.get(k, 0):
+                return False
+
+        return True
+
+    def _deliver_locked(self, msg):
+        msg_vc = {k: int(v) for k, v in (msg.get("vc") or {}).items()}
+        self._register_keys(msg_vc, sender_id=msg.get("from"))
+
+        for k, v in msg_vc.items():
+            if v > self.vc.get(k, 0):
+                self.vc[k] = v
+        self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
+
+        remote_lamport = int(msg["lamport"])
+        self.lamport = max(self.lamport, remote_lamport) + 1
+
+        self.messages.append({
+            "text": msg["text"],
+            "from": msg["from"],
+            "lamport": remote_lamport,
+            "vc": dict(msg_vc),
+        })
+
+    def _drain_pending_locked(self):
+        progressed = True
+        while progressed:
+            progressed = False
+            remaining = []
+            for msg in self.pending:
+                if self._can_deliver_locked(msg):
+                    self._deliver_locked(msg)
+                    progressed = True
+                else:
+                    remaining.append(msg)
+            self.pending = remaining
 
     def create_and_append_local(self, text):
         with self.lock:
             self.lamport += 1
-            self.vc.setdefault(NODE_ID, 0)
-            self.vc[NODE_ID] += 1
+            self.vc[NODE_ID] = self.vc.get(NODE_ID, 0) + 1
             vc_snapshot = dict(self.vc)
 
             msg = {
@@ -63,20 +111,11 @@ class NodeState:
                 return
             self.seen_ids.add(msg_id)
 
-            remote_lamport = int(msg["lamport"])
-            self.lamport = max(self.lamport, remote_lamport) + 1
-
-            self._ensure_keys(msg.get("vc"), sender_id=msg.get("from"))
-            self.vc.setdefault(NODE_ID, 0)
-            self.vc[NODE_ID] += 1
-
-            msg_vc = {k: int(v) for k, v in (msg.get("vc") or {}).items()}
-            self.messages.append({
-                "text": msg["text"],
-                "from": msg["from"],
-                "lamport": remote_lamport,
-                "vc": msg_vc,
-            })
+            if self._can_deliver_locked(msg):
+                self._deliver_locked(msg)
+                self._drain_pending_locked()
+            else:
+                self.pending.append(msg)
 
     def get_log(self):
         with self.lock:
