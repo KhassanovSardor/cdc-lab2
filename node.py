@@ -1,4 +1,4 @@
-"""Distributed node with Lamport clocks, Vector clocks, and Causal delivery (Parts 1-3)."""
+"""Distributed node with Lamport clocks, Vector clocks, Causal delivery, and KV store."""
 import json
 import os
 import threading
@@ -15,6 +15,12 @@ def _peer_key(peer):
     return peer.split(":", 1)[0]
 
 
+def _vc_dominates_or_equal(vc_a, vc_b):
+    """Return True if vc_a >= vc_b for all keys."""
+    keys = set(vc_a.keys()) | set(vc_b.keys())
+    return all(int(vc_a.get(k, 0)) >= int(vc_b.get(k, 0)) for k in keys)
+
+
 class NodeState:
     def __init__(self):
         self.lock = threading.Lock()
@@ -25,6 +31,8 @@ class NodeState:
         self.messages = []
         self.seen_ids = set()
         self.pending = []
+        self.kv = {}
+        self.seen_kv_ids = set()
 
     def _register_keys(self, msg_vc, sender_id=None):
         if sender_id:
@@ -131,13 +139,71 @@ class NodeState:
                 ]
             }
 
+    def _apply_kv_version_locked(self, key, value, ver_vc):
+        clean_vc = {k: int(v) for k, v in (ver_vc or {}).items() if int(v) > 0}
+        existing = self.kv.get(key, [])
+
+        for item in existing:
+            if _vc_dominates_or_equal(item["vc"], clean_vc):
+                return
+
+        kept = [item for item in existing if not _vc_dominates_or_equal(clean_vc, item["vc"])]
+        kept.append({"value": value, "vc": clean_vc})
+        self.kv[key] = kept
+
+    def put_kv(self, key, value, context):
+        with self.lock:
+            self.lamport += 1
+            ctx = {k: int(v) for k, v in (context or {}).items() if int(v) > 0}
+            new_vc = dict(ctx)
+            next_seq = max(int(self.vc.get(NODE_ID, 0)), int(new_vc.get(NODE_ID, 0))) + 1
+            self.vc[NODE_ID] = next_seq
+            new_vc[NODE_ID] = next_seq
+
+            self._apply_kv_version_locked(key, value, new_vc)
+
+            event = {
+                "id": str(uuid.uuid4()),
+                "key": key,
+                "value": value,
+                "vc": new_vc,
+            }
+            self.seen_kv_ids.add(event["id"])
+            return event
+
+    def receive_kv(self, event):
+        with self.lock:
+            ev_id = event.get("id")
+            if ev_id in self.seen_kv_ids:
+                return
+            if ev_id:
+                self.seen_kv_ids.add(ev_id)
+
+            ev_vc = {k: int(v) for k, v in (event.get("vc") or {}).items()}
+            self.lamport = max(self.lamport, max(ev_vc.values(), default=0)) + 1
+            for k, v in ev_vc.items():
+                if int(v) > self.vc.get(k, 0):
+                    self.vc[k] = int(v)
+
+            self._apply_kv_version_locked(event["key"], event["value"], ev_vc)
+
+    def get_kv(self, key):
+        with self.lock:
+            versions = self.kv.get(key, [])
+            return {
+                "versions": [
+                    {"value": v["value"], "vc": dict(v["vc"])}
+                    for v in versions
+                ]
+            }
+
 
 STATE = NodeState()
 
 
-def send_to_peer(peer, msg):
-    url = f"http://{peer}/internal/msg"
-    payload = json.dumps(msg).encode()
+def send_to_peer(peer, path, payload_obj):
+    url = f"http://{peer}{path}"
+    payload = json.dumps(payload_obj).encode()
     while True:
         try:
             req = urllib.request.Request(
@@ -155,7 +221,12 @@ def send_to_peer(peer, msg):
 
 def broadcast_message(msg):
     for peer in PEERS:
-        threading.Thread(target=send_to_peer, args=(peer, msg), daemon=True).start()
+        threading.Thread(target=send_to_peer, args=(peer, "/internal/msg", msg), daemon=True).start()
+
+
+def broadcast_kv(event):
+    for peer in PEERS:
+        threading.Thread(target=send_to_peer, args=(peer, "/internal/kv", event), daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -179,6 +250,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if self.path == "/log":
             return self.reply(200, STATE.get_log())
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            return self.reply(200, STATE.get_kv(key))
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -192,9 +266,19 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body()
             STATE.receive_remote(data)
             return self.reply(200, {"ok": True})
+        if self.path == "/internal/kv":
+            data = self.body()
+            STATE.receive_kv(data)
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            data = self.body()
+            event = STATE.put_kv(key, data.get("value"), data.get("context") or {})
+            broadcast_kv(event)
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
