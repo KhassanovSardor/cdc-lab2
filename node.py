@@ -1,9 +1,8 @@
-"""Distributed node with Lamport clocks (Part 1)."""
+"""Distributed node with Lamport and Vector clocks (Parts 1 & 2)."""
 import json
 import os
 import threading
 import time
-import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,24 +11,49 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = [p.strip() for p in os.environ.get("PEERS", "").split(",") if p.strip()]
 
 
+def _peer_key(peer):
+    return peer.split(":", 1)[0]
+
+
 class NodeState:
     def __init__(self):
         self.lock = threading.Lock()
         self.lamport = 0
+        self.vc = {NODE_ID: 0}
+        for peer in PEERS:
+            self.vc.setdefault(_peer_key(peer), 0)
         self.messages = []
         self.seen_ids = set()
+
+    def _ensure_keys(self, remote_vc, sender_id=None):
+        if sender_id:
+            self.vc.setdefault(sender_id, 0)
+        for k, v in (remote_vc or {}).items():
+            self.vc.setdefault(k, 0)
+            if int(v) > self.vc[k]:
+                self.vc[k] = int(v)
 
     def create_and_append_local(self, text):
         with self.lock:
             self.lamport += 1
+            self.vc.setdefault(NODE_ID, 0)
+            self.vc[NODE_ID] += 1
+            vc_snapshot = dict(self.vc)
+
             msg = {
                 "id": str(uuid.uuid4()),
                 "text": text,
                 "from": NODE_ID,
                 "lamport": self.lamport,
+                "vc": vc_snapshot,
             }
             self.seen_ids.add(msg["id"])
-            self.messages.append({"text": msg["text"], "from": msg["from"], "lamport": msg["lamport"]})
+            self.messages.append({
+                "text": msg["text"],
+                "from": msg["from"],
+                "lamport": msg["lamport"],
+                "vc": dict(vc_snapshot),
+            })
             return msg
 
     def receive_remote(self, msg):
@@ -38,16 +62,35 @@ class NodeState:
             if msg_id in self.seen_ids:
                 return
             self.seen_ids.add(msg_id)
-            self.lamport = max(self.lamport, int(msg["lamport"])) + 1
+
+            remote_lamport = int(msg["lamport"])
+            self.lamport = max(self.lamport, remote_lamport) + 1
+
+            self._ensure_keys(msg.get("vc"), sender_id=msg.get("from"))
+            self.vc.setdefault(NODE_ID, 0)
+            self.vc[NODE_ID] += 1
+
+            msg_vc = {k: int(v) for k, v in (msg.get("vc") or {}).items()}
             self.messages.append({
                 "text": msg["text"],
                 "from": msg["from"],
-                "lamport": int(msg["lamport"]),
+                "lamport": remote_lamport,
+                "vc": msg_vc,
             })
 
     def get_log(self):
         with self.lock:
-            return {"messages": list(self.messages)}
+            return {
+                "messages": [
+                    {
+                        "text": m["text"],
+                        "from": m["from"],
+                        "lamport": m["lamport"],
+                        "vc": dict(m["vc"]),
+                    }
+                    for m in self.messages
+                ]
+            }
 
 
 STATE = NodeState()
